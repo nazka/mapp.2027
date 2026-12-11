@@ -129,6 +129,11 @@
 
     /* ---------- Kerstboom-pin ---------- */
     .xmas { position: relative; width: 90px; height: 120px; pointer-events: none; }
+    .xmas .drop { pointer-events: none; }
+    .xmas.movable .drop { pointer-events: auto; cursor: grab; }
+    .xmas.dragging .drop { cursor: grabbing; }
+    .xmas.dragging svg { transform: translateY(-10px) scale(1.06); filter: drop-shadow(0 16px 10px rgba(0,0,0,.45)); transition: transform .15s; }
+    .xmas.dragging .greeting { opacity: .55; }
     .xmas .drop {
       position: absolute; inset: 0;
       animation: drop 1.1s cubic-bezier(.3, 0, .35, 1) both;
@@ -306,10 +311,11 @@
         namePlaceholder: 'Zodat de ontvanger weet van wie de wens komt',
         fromName: 'Van',
         received: 'Iemand plantte deze boom voor jou. Plant er zelf ook één!',
-        planted: 'Je boom staat er! Typ je wens en deel de link met wie je wilt.',
+        planted: 'Je boom staat er! Sleep hem als je hem wilt verplaatsen. Typ je wens en deel de link met wie je wilt.',
+        moved: 'Boom verplaatst.',
         madeBy: 'Gemaakt door',
         fromSender: 'Persoonlijke wens van de afzender',
-        hint: 'Typ een adres of plaats en kies een suggestie.',
+        hint: 'Zoek een adres of plaats, of klik op de kaart om je kerstboom te planten.',
         pick: 'Kies een suggestie of druk op Zoek.',
         noSuggest: 'Geen suggesties gevonden.',
         searching: 'Zoeken…',
@@ -334,10 +340,11 @@
         namePlaceholder: 'So the recipient knows who it is from',
         fromName: 'From',
         received: 'Someone planted this tree for you. Plant one yourself!',
-        planted: 'Your tree is planted! Type your wish and share the link with anyone you like.',
+        planted: 'Your tree is planted! Drag it if you want to move it. Type your wish and share the link with anyone you like.',
+        moved: 'Tree moved.',
         madeBy: 'Made by',
         fromSender: 'Personal wish from the sender',
-        hint: 'Type an address or place and pick a suggestion.',
+        hint: 'Search an address or place, or click the map to plant your Christmas tree.',
         pick: 'Pick a suggestion or press Search.',
         noSuggest: 'No suggestions found.',
         searching: 'Searching…',
@@ -632,30 +639,76 @@
     function dropTree(lngLat) {
       if (marker) marker.remove();
       // anchor 'bottom': de voet van de boom staat exact op de plek
-      marker = new maptilersdk.Marker({ element: makeTreeElement(), anchor: 'bottom' })
+      const el = makeTreeElement();
+      // Een eigen boom kun je verslepen; de boom uit een gedeelde link niet
+      marker = new maptilersdk.Marker({ element: el, anchor: 'bottom', draggable: ownTree })
         .setLngLat(lngLat)
         .addTo(map);
+      if (ownTree) {
+        el.classList.add('movable');
+        marker.on('dragstart', () => el.classList.add('dragging'));
+        marker.on('dragend', () => {
+          el.classList.remove('dragging');
+          const ll = marker.getLngLat();
+          treeLngLat = [ll.lng, ll.lat];
+          updateShare();
+          say('moved');
+          describePlace(treeLngLat);
+          track('Boom verplaatst', { taal: lang });
+        });
+      }
       treeLngLat = lngLat;
       updateShare();
     }
 
-    function goTo(feature) {
+    // Naam van de plek tonen (omgekeerd geocoderen); mislukt het, dan blijft de melding staan
+    async function describePlace(lngLat) {
+      try {
+        const res = await maptilersdk.geocoding.reverse(lngLat, { language: [lang], limit: 1 });
+        const f = res.features && res.features[0];
+        if (f && f.place_name) { statusKey = null; setStatus(f.place_name); }
+      } catch (err) { console.warn('Plaatsnaam ophalen mislukt', err); }
+    }
+
+    // Eerste eigen boom (ook na het openen van een gedeelde link): wensvelden tonen,
+    // en leegmaken zodat je niet de wens en naam van de afzender doorstuurt.
+    function claimTree() {
+      if (ownTree) return;
+      ownTree = true;
+      if (shared) { wishInput.value = ''; nameInput.value = ''; }
+      document.getElementById('wishBox').hidden = false;
+      panelEl.classList.add('planted');
+    }
+
+    // Planten op een plek: ver uitgezoomd eerst ernaartoe vliegen, anders meteen laten vallen
+    function plantAt(lngLat, placeName) {
       stopSpin();
-      const lngLat = feature.center || feature.geometry.coordinates; // [lng, lat]
-      statusKey = null;
-      setStatus(feature.place_name || input.value);
       if (marker) { marker.remove(); marker = null; }
-      map.flyTo({ center: lngLat, zoom: 17, pitch: 40, bearing: -15, padding: viewPadding(), speed: 1.3, curve: 1.5, essential: true });
-      // Eerste eigen boom (ook na het openen van een gedeelde link): wensvelden tonen,
-      // en leegmaken zodat je niet de wens en naam van de afzender doorstuurt.
-      if (!ownTree) {
-        ownTree = true;
-        if (shared) { wishInput.value = ''; nameInput.value = ''; }
-        document.getElementById('wishBox').hidden = false;
-        panelEl.classList.add('planted');
-      }
+      claimTree();
       const viaLink = shared ? 'ja' : 'nee';
-      map.once('moveend', () => { dropTree(lngLat); say('planted'); track('Boom geplant', { taal: lang, na_gedeelde_link: viaLink }); });
+      const done = () => {
+        dropTree(lngLat);
+        say('planted');
+        if (placeName) { statusKey = null; setStatus(placeName); } else describePlace(lngLat);
+        track('Boom geplant', { taal: lang, na_gedeelde_link: viaLink, manier: placeName ? 'zoeken' : 'klikken' });
+      };
+      if (placeName || map.getZoom() < 13) {
+        map.flyTo({ center: lngLat, zoom: 17, pitch: 40, bearing: -15, padding: viewPadding(), speed: 1.3, curve: 1.5, essential: true });
+        map.once('moveend', done);
+      } else {
+        done();
+      }
+    }
+
+    // Klik of tik op de kaart = boom planten (of verplaatsen naar die plek)
+    map.on('click', (e) => {
+      if (!list.hidden) { closeList(); return; }          // eerst de suggestielijst sluiten
+      plantAt([e.lngLat.lng, e.lngLat.lat]);
+    });
+
+    function goTo(feature) {
+      const lngLat = feature.center || feature.geometry.coordinates; // [lng, lat]
+      plantAt(lngLat, feature.place_name || input.value);
     }
 
     // ---------- Zoeken met suggesties ----------
